@@ -1,41 +1,47 @@
+from datetime import date
 from decimal import Decimal
-from django.db.models import Q
+from django.db.models import Q, Sum
 from django.db import transaction, IntegrityError
+from django.core.exceptions import ValidationError
 from rest_framework import status
 from rest_framework.views import APIView
 from rest_framework.response import Response
-from django.core.exceptions import ValidationError
+from rest_framework_simplejwt.views import TokenObtainPairView
 
 from catalog_customers.models import Customer, SerializedItem, Shop
-from .models import InstallmentContract
+from .models import InstallmentContract, InstallmentSchedule
 from .services import PaymentService
 from .serializers import (
+    CustomTokenObtainPairSerializer,
     Customer360Serializer,
     CreateContractSerializer,
-    ContractOverviewSerializer
+    ContractOverviewSerializer,
+    EarlySettlementSerializer,
+    OverdueScheduleRecoverySerializer,
 )
+
+
+class CustomTokenObtainPairView(TokenObtainPairView):
+    serializer_class = CustomTokenObtainPairSerializer
 
 
 class CustomerSearchView(APIView):
     """
-    GET /api/v1/customers/search/?q=<query>&shop_id=<id>
-    Returns customer details, active contracts, and repayment status.
+    GET /api/v1/customers/search/?q=<query>
+    Searches customers strictly within the cashier's assigned shop.
     """
     def get(self, request):
         query = request.query_params.get('q', '').strip()
-        shop_id = request.query_params.get('shop_id')
-
         if not query:
             return Response(
                 {"error": "Query parameter 'q' is required."},
                 status=status.HTTP_400_BAD_REQUEST
             )
 
-        customers = Customer.objects.all()
-        if shop_id:
-            customers = customers.filter(shop_id=shop_id)
+        # Secure multi-tenant resolution: fallback to shop 1 if unassigned superuser
+        user_shop_id = getattr(request.user, 'shop_id', 1)
 
-        customers = customers.filter(
+        customers = Customer.objects.filter(shop_id=user_shop_id).filter(
             Q(phone_primary__icontains=query) |
             Q(national_id__icontains=query) |
             Q(full_name__icontains=query) |
@@ -63,9 +69,12 @@ class RecordPaymentAPIView(APIView):
                 status=status.HTTP_400_BAD_REQUEST
             )
 
+        user_shop_id = getattr(request.user, 'shop_id', 1)
+
         contract = InstallmentContract.objects.filter(
             Q(contract_number=str(contract_identifier)) |
-            (Q(id=contract_identifier) if str(contract_identifier).isdigit() else Q())
+            (Q(id=contract_identifier) if str(contract_identifier).isdigit() else Q()),
+            shop_id=user_shop_id
         ).first()
 
         if not contract:
@@ -105,6 +114,7 @@ class RecordPaymentAPIView(APIView):
             "contract_status": contract.status
         }, status=status.HTTP_201_CREATED)
 
+
 class CreateContractAPIView(APIView):
     """
     POST /api/v1/contracts/create/
@@ -118,14 +128,12 @@ class CreateContractAPIView(APIView):
 
         data = serializer.validated_data
 
-        # 1. Verify Shop
+        # 1. Verify Shop (resolved from authenticated user, with fallback)
+        shop_id = getattr(request.user, 'shop_id', data.get('shop_id', 1))
         try:
-            shop = Shop.objects.get(id=data['shop_id'])
+            shop = Shop.objects.get(id=shop_id)
         except Shop.DoesNotExist:
-            return Response(
-                {"error": f"Shop with ID {data['shop_id']} does not exist."},
-                status=status.HTTP_404_NOT_FOUND
-            )
+            return Response({"error": "Assigned shop not found."}, status=status.HTTP_404_NOT_FOUND)
 
         # 2. Verify Customer (matches DB id OR customer_id code)
         customer = Customer.objects.filter(
@@ -176,3 +184,122 @@ class CreateContractAPIView(APIView):
 
         output_serializer = ContractOverviewSerializer(contract)
         return Response(output_serializer.data, status=status.HTTP_201_CREATED)
+
+
+class EarlySettlementAPIView(APIView):
+    """
+    POST /api/v1/contracts/settle-early/
+    Closes an active contract via lump-sum cash + markup discount write-off,
+    releasing appliance ownership (SETTLED_OWNED) to the customer.
+    """
+    def post(self, request):
+        serializer = EarlySettlementSerializer(data=request.data)
+        if not serializer.is_valid():
+            return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
+
+        data = serializer.validated_data
+        contract_identifier = data['contract_id']
+        user_shop_id = getattr(request.user, 'shop_id', 1)
+
+        contract = InstallmentContract.objects.filter(
+            Q(contract_number=str(contract_identifier)) |
+            (Q(id=contract_identifier) if str(contract_identifier).isdigit() else Q()),
+            shop_id=user_shop_id
+        ).first()
+
+        if not contract:
+            return Response(
+                {"error": f"Contract '{contract_identifier}' not found."},
+                status=status.HTTP_404_NOT_FOUND
+            )
+
+        if contract.status == 'COMPLETED' or contract.remaining_balance <= Decimal('0.00'):
+            return Response(
+                {"error": f"Contract '{contract.contract_number}' is already settled."},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+
+        receipt_slip = data['manual_receipt_no'].strip()
+
+        try:
+            payment = PaymentService.settle_contract_early(
+                contract=contract,
+                cash_collected=data['cash_collected'],
+                discount_amount=data['discount_amount'],
+                manual_receipt_no=receipt_slip,
+                notes=data.get('collector_notes', '')
+            )
+        except ValidationError as e:
+            msg = e.message_dict if hasattr(e, 'message_dict') else (e.message if hasattr(e, 'message') else str(e))
+            return Response({"error": msg}, status=status.HTTP_400_BAD_REQUEST)
+        except IntegrityError:
+            return Response(
+                {"error": f"Receipt slip '{receipt_slip}' has already been recorded for Contract {contract.contract_number}."},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+
+        return Response({
+            "message": "Contract settled early and ownership transferred.",
+            "payment_id": payment.id,
+            "contract_number": contract.contract_number,
+            "cash_collected": str(data['cash_collected']),
+            "discount_applied": str(data['discount_amount']),
+            "contract_remaining_balance": str(contract.remaining_balance),
+            "contract_status": contract.status,
+            "serialized_item_status": contract.serialized_item.status if contract.serialized_item else None
+        }, status=status.HTTP_200_OK)
+
+
+class OverdueRecoveryDashboardAPIView(APIView):
+    """
+    GET /api/v1/contracts/overdue/
+    Returns delinquent installment schedules, aging buckets, and recovery totals
+    for the cashier/recovery officer's shop.
+    """
+    def get(self, request):
+        user_shop_id = getattr(request.user, 'shop_id', 1)
+        today = date.today()
+
+        # Catch any unpaid schedule whose due_date has passed OR is explicitly marked OVERDUE
+        overdue_qs = InstallmentSchedule.objects.filter(
+            contract__shop_id=user_shop_id,
+            contract__status__in=['ACTIVE', 'DEFAULTED'],
+            remaining_due__gt=Decimal('0.00')
+        ).filter(
+            Q(status='OVERDUE') | Q(due_date__lt=today)
+        ).select_related(
+            'contract',
+            'contract__customer',
+            'contract__serialized_item__product'
+        ).order_by('due_date', 'installment_number')
+
+        # Compute high-level KPI metrics for dashboard header cards
+        total_arrears = overdue_qs.aggregate(total=Sum('remaining_due'))['total'] or Decimal('0.00')
+
+        bucket_totals = {
+            "1_to_30_days": Decimal('0.00'),
+            "31_to_60_days": Decimal('0.00'),
+            "61_to_90_days": Decimal('0.00'),
+            "90_plus_days": Decimal('0.00'),
+        }
+
+        for sched in overdue_qs:
+            days = (today - sched.due_date).days if sched.due_date < today else 1
+            if days <= 30:
+                bucket_totals["1_to_30_days"] += sched.remaining_due
+            elif days <= 60:
+                bucket_totals["31_to_60_days"] += sched.remaining_due
+            elif days <= 90:
+                bucket_totals["61_to_90_days"] += sched.remaining_due
+            else:
+                bucket_totals["90_plus_days"] += sched.remaining_due
+
+        serializer = OverdueScheduleRecoverySerializer(overdue_qs, many=True)
+
+        return Response({
+            "as_of_date": str(today),
+            "total_delinquent_installments": overdue_qs.count(),
+            "total_overdue_arrears": str(total_arrears),
+            "aging_breakdown": {k: str(v) for k, v in bucket_totals.items()},
+            "delinquent_schedules": serializer.data
+        }, status=status.HTTP_200_OK)
