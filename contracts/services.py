@@ -115,11 +115,24 @@ class PaymentService:
         payment.full_clean()
         payment.save()
 
-        # 2. Mark all remaining schedules as PAID
-        contract.schedules.filter(status__in=['PENDING', 'PARTIAL', 'OVERDUE']).update(
-            remaining_due=Decimal('0.00'),
-            status='PAID'
-        )
+        # 2. Allocate the lump-sum cash across remaining schedules via FIFO
+        unallocated_cash = cash_collected
+        pending_schedules = contract.schedules.filter(
+            status__in=['PENDING', 'PARTIAL', 'OVERDUE']
+        ).order_by('installment_number')
+
+        for schedule in pending_schedules:
+            if unallocated_cash >= schedule.remaining_due:
+                unallocated_cash -= schedule.remaining_due
+                schedule.paid_amount += schedule.remaining_due
+            elif unallocated_cash > Decimal('0.00'):
+                schedule.paid_amount += unallocated_cash
+                unallocated_cash = Decimal('0.00')
+
+            # Remaining balance on the schedule is zeroed out (covered by cash + discount)
+            schedule.remaining_due = Decimal('0.00')
+            schedule.status = 'PAID'
+            schedule.save()
 
         # 3. Finalize contract and inventory title
         contract.remaining_balance = Decimal('0.00')

@@ -8,7 +8,7 @@ from rest_framework.views import APIView
 from rest_framework.response import Response
 from rest_framework_simplejwt.views import TokenObtainPairView
 
-from catalog_customers.models import Customer, SerializedItem, Shop
+from catalog_customers.models import Customer, Product, SerializedItem, Shop, Guarantor
 from .models import InstallmentContract, InstallmentSchedule
 from .services import PaymentService
 from .serializers import (
@@ -17,6 +17,7 @@ from .serializers import (
     CreateContractSerializer,
     ContractOverviewSerializer,
     EarlySettlementSerializer,
+    GuarantorSerializer,
     OverdueScheduleRecoverySerializer,
 )
 
@@ -46,7 +47,7 @@ class CustomerSearchView(APIView):
             Q(national_id__icontains=query) |
             Q(full_name__icontains=query) |
             Q(customer_id__icontains=query)
-        ).prefetch_related('contracts__schedules', 'contracts__serialized_item__product')
+        ).prefetch_related('guarantors','contracts__schedules', 'contracts__serialized_item__product')[:20]
 
         serializer = Customer360Serializer(customers, many=True)
         return Response(serializer.data, status=status.HTTP_200_OK)
@@ -303,3 +304,280 @@ class OverdueRecoveryDashboardAPIView(APIView):
             "aging_breakdown": {k: str(v) for k, v in bucket_totals.items()},
             "delinquent_schedules": serializer.data
         }, status=status.HTTP_200_OK)
+
+class CustomerListCreateAPIView(APIView):
+    """
+    GET  /api/v1/customers/ -> Lists all shop customers with their guarantors & contracts
+    POST /api/v1/customers/ -> Registers a new customer and their Guarantor (Zamin)
+    """
+    def get(self, request):
+        user_shop_id = getattr(request.user, 'shop_id', 1)
+        customers = Customer.objects.filter(shop_id=user_shop_id).prefetch_related(
+            'guarantors',
+            'contracts__schedules',
+            'contracts__serialized_item__product'
+        ).order_by('-id')
+        serializer = Customer360Serializer(customers, many=True)
+        return Response(serializer.data, status=status.HTTP_200_OK)
+
+    @transaction.atomic
+    def post(self, request):
+        user_shop_id = getattr(request.user, 'shop_id', 1)
+        shop = Shop.objects.filter(id=user_shop_id).first() or Shop.objects.first()
+
+        customer_id = str(request.data.get('customer_id', '')).strip()
+        full_name = str(request.data.get('full_name', '')).strip()
+        phone_primary = str(request.data.get('phone_primary', '')).strip()
+        national_id = str(request.data.get('national_id', '')).strip()
+        home_address = str(request.data.get('home_address', '')).strip()
+
+        # Guarantor model fields
+        g_name = str(request.data.get('guarantor_name', '')).strip()
+        g_relation = str(request.data.get('guarantor_relationship', '')).strip()
+        g_phone = str(request.data.get('guarantor_phone', '')).strip()
+        g_cnic = str(request.data.get('guarantor_cnic', '')).strip()
+        g_address = str(request.data.get('guarantor_address', '')).strip()
+
+        if not all([customer_id, full_name, phone_primary, national_id]):
+            return Response(
+                {"error": "Customer Code, Full Name, Phone, and CNIC are required."},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+
+        if Customer.objects.filter(shop=shop, customer_id=customer_id).exists():
+            return Response(
+                {"error": f"Customer Code '{customer_id}' already exists in your shop."},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+
+        try:
+            customer = Customer(
+                shop=shop,
+                customer_id=customer_id,
+                full_name=full_name,
+                phone_primary=phone_primary,
+                national_id=national_id,
+                home_address=home_address,
+            )
+            customer.full_clean()
+            customer.save()
+
+            # If guarantor details are provided, validate & create in Guarantor table
+            if g_name:
+                if not all([g_relation, g_phone, g_cnic, g_address]):
+                    raise ValidationError(
+                        "When adding a Guarantor, their Name, Relationship, Phone, CNIC (XXXXX-XXXXXXX-X), and Address are all required."
+                    )
+                guarantor = Guarantor(
+                    customer=customer,
+                    full_name=g_name,
+                    relationship=g_relation,
+                    phone=g_phone,
+                    national_id=g_cnic,
+                    home_address=g_address,
+                )
+                guarantor.full_clean()  # Enforces your XXXXX-XXXXXXX-X RegexValidator!
+                guarantor.save()
+
+        except ValidationError as e:
+            msg = e.message_dict if hasattr(e, 'message_dict') else (e.message if hasattr(e, 'message') else str(e))
+            return Response({"error": msg}, status=status.HTTP_400_BAD_REQUEST)
+        except Exception as e:
+            return Response({"error": str(e)}, status=status.HTTP_400_BAD_REQUEST)
+
+        return Response(Customer360Serializer(customer).data, status=status.HTTP_201_CREATED)
+
+
+class InventoryListCreateAPIView(APIView):
+    """
+    GET  /api/v1/inventory/ -> Lists all serialized units (IN_STOCK, ALLOCATED, SETTLED)
+    POST /api/v1/inventory/ -> Adds a product & new IN_STOCK serialized unit
+    """
+    def get(self, request):
+        user_shop_id = getattr(request.user, 'shop_id', 1)
+        status_filter = request.query_params.get('status')
+
+        items = SerializedItem.objects.filter(
+            product__shop_id=user_shop_id
+        ).select_related('product').order_by('-id')
+
+        if status_filter:
+            items = items.filter(status=status_filter)
+
+        data = []
+        for item in items:
+            product = item.product
+            product_display = (
+                getattr(product, 'name', None)
+                or getattr(product, 'model_name', None)
+                or getattr(product, 'product_name', None)
+                or getattr(product, 'title', None)
+                or getattr(product, 'model_number', None)
+                or str(product)
+            )
+            cash_price = (
+                getattr(product, 'cash_price', None)
+                or getattr(product, 'base_cash_price', None)
+                or getattr(product, 'base_price', None)
+                or getattr(product, 'price', None)
+                or Decimal('0.00')
+            )
+            data.append({
+                "id": item.id,
+                "serial_number": item.serial_number,
+                "status": item.status,
+                "product_id": product.id,
+                "product_name": str(product_display),
+                "brand": str(getattr(product, 'brand', '') or ''),
+                "cash_price": str(cash_price),
+            })
+
+        return Response(data, status=status.HTTP_200_OK)
+
+    def post(self, request):
+        user_shop_id = getattr(request.user, 'shop_id', 1)
+        shop = Shop.objects.filter(id=user_shop_id).first() or Shop.objects.first()
+
+        product_name = str(request.data.get('product_name', '')).strip()
+        serial_number = str(request.data.get('serial_number', '')).strip()
+        brand = str(request.data.get('brand', 'Generic')).strip()
+        cash_price_raw = request.data.get('cash_price', '0.00')
+
+        if not all([product_name, serial_number]):
+            return Response(
+                {"error": "Appliance Name and Serial Number are required."},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+
+        if SerializedItem.objects.filter(serial_number=serial_number).exists():
+            return Response(
+                {"error": f"Serial Number '{serial_number}' already exists in inventory."},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+
+        try:
+            cash_price = Decimal(str(cash_price_raw or '0.00'))
+        except Exception:
+            cash_price = Decimal('0.00')
+
+        try:
+            with transaction.atomic():
+                product_fields = {f.name: f for f in Product._meta.concrete_fields if not f.primary_key}
+                lookup_kwargs = {}
+                if 'shop' in product_fields:
+                    lookup_kwargs['shop'] = shop
+
+                # Match existing product by its primary text identifier
+                name_field_used = None
+                for candidate in ['name', 'model_name', 'product_name', 'title', 'model_number', 'sku']:
+                    if candidate in product_fields:
+                        lookup_kwargs[candidate] = product_name
+                        name_field_used = candidate
+                        break
+
+                defaults = {}
+                for fname, field in product_fields.items():
+                    if fname in lookup_kwargs:
+                        continue
+                    internal_type = field.get_internal_type()
+                    if internal_type == 'DecimalField':
+                        defaults[fname] = cash_price
+                    elif internal_type in ('IntegerField', 'PositiveIntegerField', 'PositiveSmallIntegerField'):
+                        defaults[fname] = 0
+                    elif internal_type == 'BooleanField':
+                        defaults[fname] = True
+                    elif internal_type == 'CharField':
+                        if 'brand' in fname:
+                            defaults[fname] = brand
+                        elif 'category' in fname:
+                            defaults[fname] = 'Appliances'
+                        elif 'sku' in fname or 'code' in fname or 'model' in fname:
+                            defaults[fname] = f"{product_name}-{serial_number}"[:50]
+                        else:
+                            defaults[fname] = product_name
+
+                product, created = Product.objects.get_or_create(
+                    **lookup_kwargs,
+                    defaults=defaults
+                )
+
+                # Update price field on existing product if provided
+                if not created and cash_price > Decimal('0.00'):
+                    for fname, field in product_fields.items():
+                        if field.get_internal_type() == 'DecimalField':
+                            setattr(product, fname, cash_price)
+                    product.save()
+
+                item_kwargs = {
+                    'product': product,
+                    'serial_number': serial_number,
+                    'status': 'IN_STOCK',
+                }
+                item_field_names = {f.name for f in SerializedItem._meta.concrete_fields}
+                if 'shop' in item_field_names:
+                    item_kwargs['shop'] = shop
+
+                item = SerializedItem.objects.create(**item_kwargs)
+
+        except IntegrityError as e:
+            return Response(
+                {"error": f"Database constraint error: {str(e)}"},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+        except Exception as e:
+            return Response(
+                {"error": str(e)},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+
+        return Response({
+            "id": item.id,
+            "serial_number": item.serial_number,
+            "status": item.status,
+            "product_id": product.id,
+            "product_name": str(product),
+            "cash_price": str(cash_price),
+        }, status=status.HTTP_201_CREATED)
+
+class AddGuarantorAPIView(APIView):
+    """
+    POST /api/v1/customers/add-guarantor/
+    Allows adding a Guarantor (Zamin) to an existing customer from the Flutter counter.
+    """
+    @transaction.atomic
+    def post(self, request):
+        user_shop_id = getattr(request.user, 'shop_id', 1)
+        customer_code = str(request.data.get('customer_id', '')).strip()
+
+        customer = Customer.objects.filter(shop_id=user_shop_id, customer_id=customer_code).first()
+        if not customer:
+            return Response({"error": f"Customer '{customer_code}' not found."}, status=status.HTTP_404_NOT_FOUND)
+
+        full_name = str(request.data.get('full_name', '')).strip()
+        relationship = str(request.data.get('relationship', '')).strip()
+        phone = str(request.data.get('phone', '')).strip()
+        national_id = str(request.data.get('national_id', '')).strip()
+        home_address = str(request.data.get('home_address', '')).strip()
+
+        if not all([full_name, relationship, phone, national_id, home_address]):
+            return Response(
+                {"error": "All Guarantor fields (Name, Relationship, Phone, CNIC, and Address) are required."},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+
+        try:
+            guarantor = Guarantor(
+                customer=customer,
+                full_name=full_name,
+                relationship=relationship,
+                phone=phone,
+                national_id=national_id,
+                home_address=home_address,
+            )
+            guarantor.full_clean()
+            guarantor.save()
+        except ValidationError as e:
+            msg = e.message_dict if hasattr(e, 'message_dict') else str(e)
+            return Response({"error": msg}, status=status.HTTP_400_BAD_REQUEST)
+
+        return Response(GuarantorSerializer(guarantor).data, status=status.HTTP_201_CREATED)

@@ -2,7 +2,7 @@ from decimal import Decimal
 from datetime import date
 from rest_framework import serializers
 from .models import InstallmentContract, InstallmentSchedule, Payment
-from catalog_customers.models import Customer, SerializedItem
+from catalog_customers.models import Customer, SerializedItem, Shop, Guarantor
 from rest_framework_simplejwt.serializers import TokenObtainPairSerializer
 
 
@@ -41,9 +41,22 @@ class ContractOverviewSerializer(serializers.ModelSerializer):
             'schedules',
         ]
 
+class GuarantorSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = Guarantor
+        fields = [
+            'id',
+            'full_name',
+            'relationship',
+            'phone',
+            'national_id',
+            'home_address',
+        ]
+
 
 class Customer360Serializer(serializers.ModelSerializer):
     contracts = ContractOverviewSerializer(many=True, read_only=True)
+    guarantors = GuarantorSerializer(many=True, read_only=True)
     total_active_debt = serializers.SerializerMethodField()
     overdue_count = serializers.SerializerMethodField()
 
@@ -59,6 +72,7 @@ class Customer360Serializer(serializers.ModelSerializer):
             'total_active_debt',
             'overdue_count',
             'contracts',
+            'guarantors',
         ]
 
     def get_total_active_debt(self, obj):
@@ -135,7 +149,8 @@ class OverdueScheduleRecoverySerializer(serializers.ModelSerializer):
     customer_id_code = serializers.CharField(source='contract.customer.customer_id', read_only=True)
     phone_primary = serializers.CharField(source='contract.customer.phone_primary', read_only=True)
     home_address = serializers.CharField(source='contract.customer.home_address', read_only=True)
-    product_name = serializers.CharField(source='contract.serialized_item.product.name', read_only=True)
+    guarantors = GuarantorSerializer(source='contract.customer.guarantors', many=True, read_only=True)
+    product_name = serializers.CharField(source='contract.serialized_item.product.__str__', read_only=True)
     serial_number = serializers.CharField(source='contract.serialized_item.serial_number', read_only=True)
     days_overdue = serializers.SerializerMethodField()
     aging_bucket = serializers.SerializerMethodField()
@@ -157,10 +172,11 @@ class OverdueScheduleRecoverySerializer(serializers.ModelSerializer):
             'customer_id_code',
             'phone_primary',
             'home_address',
+            'guarantors',
             'product_name',
             'serial_number',
         ]
-
+        
     def get_days_overdue(self, obj):
         if obj.due_date and obj.due_date < date.today():
             return (date.today() - obj.due_date).days

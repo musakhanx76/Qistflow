@@ -65,11 +65,19 @@ class InstallmentContract(models.Model):
 
         two_places = Decimal('0.01')
         markup_factor = self.markup_percentage / Decimal('100.0')
+
+        # 1. Standard principal remaining after down payment (for record keeping)
         self.financed_principal = self.product_cash_price - self.down_payment
-        self.markup_amount = (self.financed_principal * markup_factor).quantize(
+
+        # 2. MARKUP ON FULL CASH PRICE: Apply percentage to the total tagged cash price
+        self.markup_amount = (self.product_cash_price * markup_factor).quantize(
             two_places, rounding=ROUND_HALF_UP
         )
-        self.total_financed_payable = self.financed_principal + self.markup_amount
+
+        # 3. TOTAL PAYABLE: (Cash Price + Total Markup) - Down Payment
+        self.total_financed_payable = (self.product_cash_price + self.markup_amount) - self.down_payment
+
+        # 4. Monthly Installment split evenly across tenure
         self.monthly_installment = (self.total_financed_payable / Decimal(self.tenure_months)).quantize(
             two_places, rounding=ROUND_HALF_UP
         )
