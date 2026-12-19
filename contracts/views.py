@@ -29,7 +29,9 @@ class CustomTokenObtainPairView(TokenObtainPairView):
 class CustomerSearchView(APIView):
     """
     GET /api/v1/customers/search/?q=<query>
-    Searches customers strictly within the cashier's assigned shop.
+    - Pure digits (e.g., '48'): exact match on customer_id (Khata #) first.
+    - Formatted CNIC (with dashes): matches national_id.
+    - Text (e.g., 'Attique' or 'Khan'): searches full_name.
     """
     def get(self, request):
         query = request.query_params.get('q', '').strip()
@@ -39,15 +41,22 @@ class CustomerSearchView(APIView):
                 status=status.HTTP_400_BAD_REQUEST
             )
 
-        # Secure multi-tenant resolution: fallback to shop 1 if unassigned superuser
         user_shop_id = getattr(request.user, 'shop_id', 1)
+        base_qs = Customer.objects.filter(shop_id=user_shop_id).prefetch_related(
+            'guarantors',
+            'contracts__schedules',
+            'contracts__serialized_item__product'
+        )
 
-        customers = Customer.objects.filter(shop_id=user_shop_id).filter(
-            Q(phone_primary__icontains=query) |
-            Q(national_id__icontains=query) |
-            Q(full_name__icontains=query) |
-            Q(customer_id__icontains=query)
-        ).prefetch_related('guarantors','contracts__schedules', 'contracts__serialized_item__product')[:20]
+        if query.isdigit():
+            # Khata # lookup: exact match only so '48' never matches '49' or phone digits
+            customers = base_qs.filter(customer_id__iexact=query)
+        elif '-' in query:
+            # CNIC lookup
+            customers = base_qs.filter(national_id__icontains=query)[:20]
+        else:
+            # Name lookup
+            customers = base_qs.filter(full_name__icontains=query).order_by('full_name')[:20]
 
         serializer = Customer360Serializer(customers, many=True)
         return Response(serializer.data, status=status.HTTP_200_OK)

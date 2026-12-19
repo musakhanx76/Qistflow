@@ -12,6 +12,7 @@ class CounterDashboardScreen extends StatefulWidget {
 
 class _CounterDashboardScreenState extends State<CounterDashboardScreen> {
   int _selectedIndex = 0;
+  Customer360Model? _expandedLedgerCustomer;
 
   Future<void> _showAddGuarantorDialog(Customer360Model customer) async {
     final gNameCtrl = TextEditingController();
@@ -143,7 +144,22 @@ class _CounterDashboardScreenState extends State<CounterDashboardScreen> {
   @override
   void initState() {
     super.initState();
-    // Do not auto-search on startup so the counter screen starts clean
+    _refreshCommandCenter();
+  }
+
+  Future<void> _refreshCommandCenter() async {
+    await Future.wait([
+      _loadCustomersDirectory(),
+      _loadInventory(),
+      _loadOverdueDashboard(),
+    ]);
+  }
+
+  Future<void> _loadNewContractData() async {
+    await Future.wait([
+      if (_allCustomers.isEmpty) _loadCustomersDirectory(),
+      if (_inventoryItems.isEmpty) _loadInventory(),
+    ]);
   }
 
   Future<void> _runCustomerSearch() async {
@@ -216,7 +232,7 @@ class _CounterDashboardScreenState extends State<CounterDashboardScreen> {
     }
   }
 
-  Future<void> _showAddCustomerDialog() async {
+  Future<String?> _showAddCustomerDialog() async {
     final codeCtrl = TextEditingController();
     final nameCtrl = TextEditingController();
     final phoneCtrl = TextEditingController();
@@ -233,7 +249,7 @@ class _CounterDashboardScreenState extends State<CounterDashboardScreen> {
     String? modalError;
     bool submitting = false;
 
-    await showDialog(
+    final createdCode = await showDialog<String>(
       context: context,
       builder: (ctx) => StatefulBuilder(
         builder: (ctx, setModalState) => AlertDialog(
@@ -396,7 +412,7 @@ class _CounterDashboardScreenState extends State<CounterDashboardScreen> {
                           guarantorAddress: gAddressCtrl.text.trim(),
                         );
                         if (!mounted) return;
-                        Navigator.pop(ctx);
+                        Navigator.pop(ctx, created.customerId.toString());
                         ScaffoldMessenger.of(context).showSnackBar(
                           SnackBar(
                             content: Text(
@@ -419,8 +435,11 @@ class _CounterDashboardScreenState extends State<CounterDashboardScreen> {
         ),
       ),
     );
+
+    return createdCode;
   }
 
+  
   Future<void> _showAddInventoryDialog() async {
     final productCtrl = TextEditingController();
     final serialCtrl = TextEditingController();
@@ -624,94 +643,244 @@ class _CounterDashboardScreenState extends State<CounterDashboardScreen> {
     );
   }
 
-  Future<void> _showEarlySettlementDialog(ContractModel contract) async {
-    final cashCtrl = TextEditingController();
+ Future<void> _showEarlySettlementDialog(ContractModel contract) async {
+    final remaining = double.tryParse(contract.remainingBalance.toString()) ?? 0.0;
+    final cashCtrl = TextEditingController(text: remaining.toStringAsFixed(2));
     final discountCtrl = TextEditingController(text: '0.00');
     final slipCtrl = TextEditingController();
+
+    double? selectedPct;
+    bool syncLock = false;
     String? modalError;
     bool submitting = false;
+
+    String fmt(double v) => v.toStringAsFixed(2);
+
+    void applyPercent(double pct, StateSetter setModalState) {
+      syncLock = true;
+      final discount = remaining * (pct / 100.0);
+      final netCash = (remaining - discount).clamp(0.0, remaining);
+      discountCtrl.text = fmt(discount);
+      cashCtrl.text = fmt(netCash);
+      selectedPct = pct;
+      modalError = null;
+      syncLock = false;
+      setModalState(() {});
+    }
+
+    void onCashChanged(String raw, StateSetter setModalState) {
+      if (syncLock) return;
+      final trimmed = raw.trim();
+      final cash = double.tryParse(trimmed);
+      if (trimmed.isEmpty || cash == null) {
+        syncLock = true;
+        discountCtrl.text = '';
+        selectedPct = null;
+        syncLock = false;
+        setModalState(() {});
+        return;
+      }
+      syncLock = true;
+      final discount = (remaining - cash).clamp(0.0, remaining);
+      discountCtrl.text = fmt(discount);
+      selectedPct = remaining > 0 ? (discount / remaining) * 100.0 : null;
+      syncLock = false;
+      setModalState(() {});
+    }
+
+    void onDiscountChanged(String raw, StateSetter setModalState) {
+      if (syncLock) return;
+      final trimmed = raw.trim();
+      final discount = double.tryParse(trimmed);
+      if (trimmed.isEmpty || discount == null) {
+        syncLock = true;
+        cashCtrl.text = '';
+        selectedPct = null;
+        syncLock = false;
+        setModalState(() {});
+        return;
+      }
+      syncLock = true;
+      final cash = (remaining - discount).clamp(0.0, remaining);
+      cashCtrl.text = fmt(cash);
+      selectedPct = remaining > 0 ? (discount / remaining) * 100.0 : null;
+      syncLock = false;
+      setModalState(() {});
+    }
 
     await showDialog(
       context: context,
       builder: (ctx) => StatefulBuilder(
-        builder: (ctx, setModalState) => AlertDialog(
-          title: Text('Early Settlement — Contract #${contract.contractNumber}'),
-          content: SizedBox(
-            width: 400,
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  'Total Remaining to Settle: Rs. ${contract.remainingBalance}',
-                  style: const TextStyle(fontWeight: FontWeight.bold),
-                ),
-                const Text(
-                  'Note: Cash Collected + Markup Discount must equal Remaining Balance.',
-                  style: TextStyle(fontSize: 12, color: Colors.grey),
-                ),
-                const SizedBox(height: 16),
-                if (modalError != null)
-                  Container(
-                    padding: const EdgeInsets.all(10),
-                    margin: const EdgeInsets.only(bottom: 12),
-                    color: Colors.red.shade50,
-                    child: Text(modalError!, style: TextStyle(color: Colors.red.shade800, fontSize: 13)),
-                  ),
-                TextField(
-                  controller: cashCtrl,
-                  decoration: const InputDecoration(labelText: 'Net Cash Collected (Rs.)', border: OutlineInputBorder()),
-                ),
-                const SizedBox(height: 12),
-                TextField(
-                  controller: discountCtrl,
-                  decoration: const InputDecoration(labelText: 'Markup Discount Write-Off (Rs.)', border: OutlineInputBorder()),
-                ),
-                const SizedBox(height: 12),
-                TextField(
-                  controller: slipCtrl,
-                  decoration: const InputDecoration(labelText: 'Paper Receipt Slip #', border: OutlineInputBorder()),
-                ),
-              ],
-            ),
-          ),
-          actions: [
-            TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Cancel')),
-            ElevatedButton(
-              onPressed: submitting
-                  ? null
-                  : () async {
-                      setModalState(() {
-                        submitting = true;
-                        modalError = null;
-                      });
-                      try {
-                        final res = await ApiClient.instance.settleContractEarly(
-                          contractId: contract.contractNumber,
-                          cashCollected: cashCtrl.text.trim(),
-                          discountAmount: discountCtrl.text.trim(),
-                          manualReceiptNo: slipCtrl.text.trim(),
-                        );
-                        if (!mounted) return;
-                        Navigator.pop(ctx);
-                        ScaffoldMessenger.of(context).showSnackBar(
-                          SnackBar(
-                            content: Text('${res['message']} (Item: ${res['serialized_item_status']})'),
-                            backgroundColor: Colors.teal.shade800,
+        builder: (ctx, setModalState) {
+          final cash = double.tryParse(cashCtrl.text.trim());
+          final discount = double.tryParse(discountCtrl.text.trim());
+          final hasBoth = cash != null && discount != null;
+          final variance = hasBoth ? remaining - (cash + discount) : remaining;
+          final isBalanced = hasBoth && variance.abs() < 0.01 && cash >= 0 && discount >= 0;
+          final impliedPct = (remaining > 0 && discount != null) ? (discount / remaining) * 100.0 : 0.0;
+
+          return AlertDialog(
+            title: Text('Early Settlement — Contract #${contract.contractNumber}'),
+            content: SizedBox(
+              width: 440,
+              child: SingleChildScrollView(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Container(
+                      width: double.infinity,
+                      padding: const EdgeInsets.all(12),
+                      decoration: BoxDecoration(
+                        color: const Color(0xFFF4F6F9),
+                        borderRadius: BorderRadius.circular(8),
+                        border: Border.all(color: const Color(0xFFE2E8F0)),
+                      ),
+                      child: Row(
+                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                        children: [
+                          const Text('Remaining Balance', style: TextStyle(color: Colors.blueGrey)),
+                          Text(
+                            'Rs. ${fmt(remaining)}',
+                            style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 16),
                           ),
+                        ],
+                      ),
+                    ),
+                    const SizedBox(height: 12),
+                    const Text(
+                      'Quick Discount % (overwrites Cash & Write-Off)',
+                      style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: Colors.blueGrey),
+                    ),
+                    const SizedBox(height: 6),
+                    Wrap(
+                      spacing: 8,
+                      children: [5.0, 10.0, 15.0, 20.0].map((pct) {
+                        final active = selectedPct != null && (selectedPct! - pct).abs() < 0.05;
+                        return ChoiceChip(
+                          label: Text('${pct.toStringAsFixed(0)}%'),
+                          selected: active,
+                          onSelected: (_) => applyPercent(pct, setModalState),
                         );
-                        _runCustomerSearch();
-                      } catch (e) {
-                        setModalState(() {
-                          modalError = ApiClient.extractErrorMessage(e);
-                          submitting = false;
-                        });
-                      }
-                    },
-              child: const Text('Settle & Transfer Ownership'),
+                      }).toList(),
+                    ),
+                    const SizedBox(height: 12),
+                    Container(
+                      width: double.infinity,
+                      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                      decoration: BoxDecoration(
+                        color: isBalanced ? Colors.teal.shade50 : Colors.orange.shade50,
+                        borderRadius: BorderRadius.circular(8),
+                        border: Border.all(
+                          color: isBalanced ? Colors.teal.shade200 : Colors.orange.shade200,
+                        ),
+                      ),
+                      child: Row(
+                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                        children: [
+                          Text(
+                            !hasBoth
+                                ? 'Enter Net Cash or pick a % chip'
+                                : isBalanced
+                                    ? 'Balanced (Rs. 0.00 variance)'
+                                    : variance > 0
+                                        ? 'Short by Rs. ${fmt(variance)}'
+                                        : 'Over by Rs. ${fmt(variance.abs())}',
+                            style: TextStyle(
+                              fontSize: 12,
+                              fontWeight: FontWeight.w600,
+                              color: isBalanced ? Colors.teal.shade900 : Colors.orange.shade900,
+                            ),
+                          ),
+                          Text(
+                            hasBoth ? 'Discount: ${impliedPct.toStringAsFixed(1)}%' : 'Discount: —',
+                            style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
+                          ),
+                        ],
+                      ),
+                    ),
+                    const SizedBox(height: 12),
+                    if (modalError != null)
+                      Container(
+                        width: double.infinity,
+                        padding: const EdgeInsets.all(10),
+                        margin: const EdgeInsets.only(bottom: 12),
+                        decoration: BoxDecoration(
+                          color: Colors.red.shade50,
+                          borderRadius: BorderRadius.circular(8),
+                        ),
+                        child: Text(modalError!, style: TextStyle(color: Colors.red.shade800, fontSize: 13)),
+                      ),
+                    TextField(
+                      controller: cashCtrl,
+                      keyboardType: const TextInputType.numberWithOptions(decimal: true),
+                      onChanged: (v) => onCashChanged(v, setModalState),
+                      decoration: const InputDecoration(
+                        labelText: 'Net Cash Collected (Rs.)',
+                        border: OutlineInputBorder(),
+                      ),
+                    ),
+                    const SizedBox(height: 12),
+                    TextField(
+                      controller: discountCtrl,
+                      keyboardType: const TextInputType.numberWithOptions(decimal: true),
+                      onChanged: (v) => onDiscountChanged(v, setModalState),
+                      decoration: const InputDecoration(
+                        labelText: 'Markup Discount Write-Off (Rs.)',
+                        border: OutlineInputBorder(),
+                      ),
+                    ),
+                    const SizedBox(height: 12),
+                    TextField(
+                      controller: slipCtrl,
+                      decoration: const InputDecoration(
+                        labelText: 'Paper Receipt Slip #',
+                        border: OutlineInputBorder(),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
             ),
-          ],
-        ),
+            actions: [
+              TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Cancel')),
+              ElevatedButton(
+                onPressed: (!isBalanced || submitting)
+                    ? null
+                    : () async {
+                        setModalState(() {
+                          submitting = true;
+                          modalError = null;
+                        });
+                        try {
+                          final res = await ApiClient.instance.settleContractEarly(
+                            contractId: contract.contractNumber,
+                            cashCollected: fmt(cash),
+                            discountAmount: fmt(discount),
+                            manualReceiptNo: slipCtrl.text.trim(),
+                          );
+                          if (!mounted) return;
+                          Navigator.pop(ctx);
+                          ScaffoldMessenger.of(context).showSnackBar(
+                            SnackBar(
+                              content: Text('${res['message']} (Item: ${res['serialized_item_status']})'),
+                              backgroundColor: Colors.teal.shade800,
+                            ),
+                          );
+                          _runCustomerSearch();
+                          _refreshCommandCenter();
+                        } catch (e) {
+                          setModalState(() {
+                            modalError = ApiClient.extractErrorMessage(e);
+                            submitting = false;
+                          });
+                        }
+                      },
+                child: const Text('Settle & Transfer Ownership'),
+              ),
+            ],
+          );
+        },
       ),
     );
   }
@@ -719,88 +888,404 @@ class _CounterDashboardScreenState extends State<CounterDashboardScreen> {
   @override
   Widget build(BuildContext context) {
     final user = ApiClient.instance.currentUser;
+    final shopName = user?.shopName ?? 'Default Shop';
+    final username = user?.username ?? 'Cashier';
 
-    Widget activeBody;
-    switch (_selectedIndex) {
-      case 0:
-        activeBody = _buildCustomer360Tab();
-        break;
-      case 1:
-        activeBody = _buildCustomersDirectoryTab();
-        break;
-      case 2:
-        activeBody = _buildInventoryTab();
-        break;
-      case 3:
-        activeBody = _buildNewContractTab();
-        break;
-      default:
-        activeBody = _buildOverdueRecoveryTab();
-    }
+    final navItems = [
+      (icon: Icons.dashboard_outlined, activeIcon: Icons.dashboard, label: 'Command Center'),
+      (icon: Icons.people_outline, activeIcon: Icons.people, label: 'Customers'),
+      (icon: Icons.inventory_2_outlined, activeIcon: Icons.inventory_2, label: 'Inventory'),
+      (icon: Icons.add_circle_outline, activeIcon: Icons.add_circle, label: 'New Contract'),
+      (icon: Icons.warning_amber_outlined, activeIcon: Icons.warning_amber, label: 'Recovery Desk'),
+    ];
+
+    final pageTitles = [
+      'Counter Command Center',
+      'Customers Directory',
+      'Serialized Inventory',
+      'New Installment Contract',
+      'Overdue Recovery Desk',
+    ];
 
     return Scaffold(
-      appBar: AppBar(
-        backgroundColor: const Color(0xFF0F4C81),
-        foregroundColor: Colors.white,
-        title: Text('QistFlow — ${user?.shopName ?? "Counter POS"}'),
-        actions: [
-          Center(
-            child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 12),
-              child: Text('Cashier: ${user?.username ?? "Admin"}', style: const TextStyle(fontSize: 14)),
+      body: Row(
+        children: [
+          // Persistent Left Sidebar Rail
+          Container(
+            width: 224,
+            decoration: const BoxDecoration(
+              color: Color(0xFF0F2942),
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                // Brand Header
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(20, 22, 16, 18),
+                  child: Row(
+                    children: [
+                      Container(
+                        padding: const EdgeInsets.all(8),
+                        decoration: BoxDecoration(
+                          color: Colors.white.withOpacity(0.14),
+                          borderRadius: BorderRadius.circular(8),
+                        ),
+                        child: const Icon(Icons.storefront, color: Colors.white, size: 22),
+                      ),
+                      const SizedBox(width: 12),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            const Text(
+                              'QistFlow ERP',
+                              style: TextStyle(color: Colors.white, fontSize: 16, fontWeight: FontWeight.bold),
+                            ),
+                            Text(
+                              shopName,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(color: Colors.white70, fontSize: 12),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                const Divider(color: Colors.white12, height: 1),
+                const SizedBox(height: 12),
+                // Navigation Links
+                ...List.generate(navItems.length, (i) {
+                  final item = navItems[i];
+                  final selected = _selectedIndex == i;
+                  return Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 2),
+                    child: InkWell(
+                      borderRadius: BorderRadius.circular(8),
+                      onTap: () {
+                        setState(() => _selectedIndex = i);
+                        if (i == 0) _refreshCommandCenter();
+                        if (i == 1 && _allCustomers.isEmpty) _loadCustomersDirectory();
+                        if (i == 2 && _inventoryItems.isEmpty) _loadInventory();
+                        if (i == 3 && (_allCustomers.isEmpty || _inventoryItems.isEmpty)) {
+                          _loadNewContractData();
+                        }
+                        if (i == 4 && _overdueData == null) _loadOverdueDashboard();
+                      },
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 11),
+                        decoration: BoxDecoration(
+                          color: selected ? const Color(0xFF1D4E7A) : Colors.transparent,
+                          borderRadius: BorderRadius.circular(8),
+                        ),
+                        child: Row(
+                          children: [
+                            Icon(
+                              selected ? item.activeIcon : item.icon,
+                              color: selected ? Colors.white : Colors.white70,
+                              size: 20,
+                            ),
+                            const SizedBox(width: 12),
+                            Expanded(
+                              child: Text(
+                                item.label,
+                                style: TextStyle(
+                                  color: selected ? Colors.white : Colors.white70,
+                                  fontWeight: selected ? FontWeight.w600 : FontWeight.w400,
+                                  fontSize: 14,
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  );
+                }),
+                const Spacer(),
+                const Divider(color: Colors.white12, height: 1),
+                // Cashier Footer & Logout
+                Padding(
+                  padding: const EdgeInsets.all(14),
+                  child: Row(
+                    children: [
+                      const CircleAvatar(
+                        radius: 16,
+                        backgroundColor: Colors.white24,
+                        child: Icon(Icons.person, color: Colors.white, size: 18),
+                      ),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              username,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(color: Colors.white, fontSize: 13, fontWeight: FontWeight.w600),
+                            ),
+                            const Text('Counter Active', style: TextStyle(color: Colors.greenAccent, fontSize: 11)),
+                          ],
+                        ),
+                      ),
+                      IconButton(
+                        tooltip: 'Sign Out',
+                        icon: const Icon(Icons.logout, color: Colors.white70, size: 20),
+                        onPressed: () async {
+                          await ApiClient.instance.logout();
+                          if (!mounted) return;
+                          Navigator.pushReplacement(
+                            context,
+                            MaterialPageRoute(builder: (_) => const LoginScreen()),
+                          );
+                        },
+                      ),
+                    ],
+                  ),
+                ),
+              ],
             ),
           ),
-          IconButton(
-            tooltip: 'Logout',
-            icon: const Icon(Icons.logout),
-            onPressed: () async {
-              await ApiClient.instance.logout();
-              if (!mounted) return;
-              Navigator.of(context).pushReplacement(
-                MaterialPageRoute(builder: (_) => const LoginScreen()),
-              );
-            },
+
+          // Main Workspace Area
+          Expanded(
+            child: Column(
+              children: [
+                // Top Command Bar
+                Container(
+                  height: 64,
+                  padding: const EdgeInsets.symmetric(horizontal: 24),
+                  decoration: const BoxDecoration(
+                    color: Colors.white,
+                    border: Border(bottom: BorderSide(color: Color(0xFFE2E8F0))),
+                  ),
+                  child: Row(
+                    children: [
+                      Text(
+                        pageTitles[_selectedIndex],
+                        style: const TextStyle(fontSize: 18, fontWeight: FontWeight.bold, color: Color(0xFF0F2942)),
+                      ),
+                      const Spacer(),
+                      OutlinedButton.icon(
+                        onPressed: _refreshCommandCenter,
+                        icon: const Icon(Icons.refresh, size: 18),
+                        label: const Text('Sync'),
+                      ),
+                      const SizedBox(width: 10),
+                      ElevatedButton.icon(
+                        style: ElevatedButton.styleFrom(
+                          backgroundColor: const Color(0xFF0F4C81),
+                          foregroundColor: Colors.white,
+                        ),
+                        onPressed: () => setState(() => _selectedIndex = 3),
+                        icon: const Icon(Icons.add, size: 18),
+                        label: const Text('New Contract'),
+                      ),
+                    ],
+                  ),
+                ),
+                // Active Screen Content
+                Expanded(
+                  child: IndexedStack(
+                    index: _selectedIndex,
+                    children: [
+                     _buildCustomer360Tab(),     // 0: Command Center (Search + Overview)
+                     _buildCustomersDirectoryTab(),  // 1: Customers (use your actual method name)
+                     _buildInventoryTab(),        // 2: Inventory (Serialized stock table)
+                     _buildNewContractTab(),      // 3: New Contract (Form + quote calculator)
+                    _buildOverdueRecoveryTab(),     // 4: Recovery Desk (Aging buckets + Tariq Meh
+                    ],
+                  ),
+                ),
+              ],
+            ),
           ),
         ],
       ),
-      body: activeBody,
-      bottomNavigationBar: NavigationBar(
-        selectedIndex: _selectedIndex,
-        onDestinationSelected: (idx) {
-          setState(() => _selectedIndex = idx);
-          if (idx == 1) _loadCustomersDirectory();
-          if (idx == 2) _loadInventory();
-          if (idx == 3) {
-            _loadCustomersDirectory();
-            _loadInventory();
-          }
-          if (idx == 4) _loadOverdueDashboard();
-        },
-        destinations: const [
-          NavigationDestination(
-            icon: Icon(Icons.point_of_sale_outlined),
-            selectedIcon: Icon(Icons.point_of_sale),
-            label: 'Counter & 360',
+    );
+  }
+  Widget _buildCommandCenterOverview() {
+    double totalReceivables = 0;
+    int missingZaminCount = 0;
+    for (final c in _allCustomers) {
+      totalReceivables += double.tryParse(c.totalActiveBalance) ?? 0;
+      if (c.guarantors.isEmpty) missingZaminCount++;
+    }
+
+    final inStockItems = _inventoryItems.where((i) => i.status == 'IN_STOCK').toList();
+    final overdueCount = _overdueData?.totalDelinquentInstallments ?? 0;
+    final overdueTotal = _overdueData?.totalOverdueArrears ?? '0.00';
+
+    Widget kpiCard(String title, String value, String subtitle, IconData icon, Color accent) {
+      return Expanded(
+        child: Card(
+          child: Padding(
+            padding: const EdgeInsets.all(16),
+            child: Row(
+              children: [
+                Container(
+                  padding: const EdgeInsets.all(10),
+                  decoration: BoxDecoration(
+                    color: accent.withOpacity(0.1),
+                    borderRadius: BorderRadius.circular(8),
+                  ),
+                  child: Icon(icon, color: accent, size: 22),
+                ),
+                const SizedBox(width: 14),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(title, style: const TextStyle(fontSize: 12, color: Colors.blueGrey, fontWeight: FontWeight.w500)),
+                      const SizedBox(height: 2),
+                      Text(value, style: const TextStyle(fontSize: 18, fontWeight: FontWeight.bold)),
+                      Text(subtitle, style: const TextStyle(fontSize: 11, color: Colors.grey)),
+                    ],
+                  ),
+                ),
+              ],
+            ),
           ),
-          NavigationDestination(
-            icon: Icon(Icons.people_alt_outlined),
-            selectedIcon: Icon(Icons.people_alt),
-            label: 'Customers',
+        ),
+      );
+    }
+
+    return SingleChildScrollView(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          // KPI Row
+          Row(
+            children: [
+              kpiCard(
+                'Active Receivables',
+                'Rs. ${totalReceivables.toStringAsFixed(0)}',
+                '${_allCustomers.length} total customers',
+                Icons.account_balance_wallet_outlined,
+                const Color(0xFF0F4C81),
+              ),
+              const SizedBox(width: 14),
+              kpiCard(
+                'Total Overdue',
+                'Rs. $overdueTotal',
+                '$overdueCount unpaid installments',
+                Icons.warning_amber_rounded,
+                Colors.red.shade700,
+              ),
+              const SizedBox(width: 14),
+              kpiCard(
+                'In-Stock Units',
+                '${inStockItems.length}',
+                '${_inventoryItems.length} total serialized',
+                Icons.inventory_2_outlined,
+                Colors.teal.shade700,
+              ),
+              const SizedBox(width: 14),
+              kpiCard(
+                'Missing Zamin',
+                '$missingZaminCount',
+                'Customers need guarantor',
+                Icons.verified_user_outlined,
+                missingZaminCount > 0 ? Colors.orange.shade800 : Colors.green.shade700,
+              ),
+            ],
           ),
-          NavigationDestination(
-            icon: Icon(Icons.inventory_outlined),
-            selectedIcon: Icon(Icons.inventory),
-            label: 'Inventory Stock',
-          ),
-          NavigationDestination(
-            icon: Icon(Icons.add_box_outlined),
-            selectedIcon: Icon(Icons.add_box),
-            label: 'New Contract',
-          ),
-          NavigationDestination(
-            icon: Icon(Icons.warning_amber_rounded),
-            selectedIcon: Icon(Icons.warning_rounded),
-            label: 'Overdue Recovery',
+          const SizedBox(height: 16),
+
+          // Quick Actions + Recovery Pulse
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Expanded(
+                flex: 3,
+                child: Card(
+                  child: Padding(
+                    padding: const EdgeInsets.all(18),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Row(
+                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                          children: [
+                            const Text('Urgent Overdue Snapshot', style: TextStyle(fontSize: 15, fontWeight: FontWeight.bold)),
+                            TextButton(
+                              onPressed: () => setState(() => _selectedIndex = 4),
+                              child: const Text('Open Recovery Desk →'),
+                            ),
+                          ],
+                        ),
+                        const Divider(height: 16),
+                        if (_loadingOverdue)
+                          const Padding(padding: EdgeInsets.all(24), child: Center(child: CircularProgressIndicator()))
+                        else if (_overdueData == null || _overdueData!.delinquentSchedules.isEmpty)
+                          const Padding(
+                            padding: EdgeInsets.symmetric(vertical: 20),
+                            child: Text('No overdue installments right now. Shop recovery is clean.', style: TextStyle(color: Colors.grey)),
+                          )
+                        else
+                          ..._overdueData!.delinquentSchedules.take(5).map((d) => ListTile(
+                                contentPadding: EdgeInsets.zero,
+                                leading: CircleAvatar(
+                                  backgroundColor: Colors.red.shade50,
+                                  child: Icon(Icons.priority_high, color: Colors.red.shade700, size: 18),
+                                ),
+                                title: Text(
+                                  '${d.customerName} (${d.customerIdCode})',
+                                  style: const TextStyle(fontWeight: FontWeight.w600, fontSize: 14),
+                                ),
+                                subtitle: Text(
+                                  'Due: ${d.dueDate} • ${d.daysOverdue} days overdue',
+                                   style: const TextStyle(fontSize: 12),
+                                ),
+                                trailing: Text(
+                                   'Rs. ${d.remainingDue}',
+                                    style: TextStyle(color: Colors.red.shade800, fontWeight: FontWeight.bold),
+                                ),
+                                     onTap: () {
+                                      _searchController.text = d.customerIdCode;
+                                      _runCustomerSearch();
+                                },
+                              )),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+              const SizedBox(width: 14),
+              Expanded(
+                flex: 2,
+                child: Card(
+                  child: Padding(
+                    padding: const EdgeInsets.all(18),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        const Text('Counter Quick Actions', style: TextStyle(fontSize: 15, fontWeight: FontWeight.bold)),
+                        const Divider(height: 16),
+                        ElevatedButton.icon(
+                          style: ElevatedButton.styleFrom(backgroundColor: const Color(0xFF0F4C81), foregroundColor: Colors.white),
+                          onPressed: () => setState(() => _selectedIndex = 3),
+                          icon: const Icon(Icons.receipt_long, size: 18),
+                          label: const Text('Create Installment Contract'),
+                        ),
+                        const SizedBox(height: 8),
+                        OutlinedButton.icon(
+                          onPressed: () => setState(() => _selectedIndex = 1),
+                          icon: const Icon(Icons.person_add_alt_1, size: 18),
+                          label: const Text('Open Customer Directory'),
+                        ),
+                        const SizedBox(height: 8),
+                        OutlinedButton.icon(
+                          onPressed: () => setState(() => _selectedIndex = 2),
+                          icon: const Icon(Icons.qr_code_2, size: 18),
+                          label: const Text('Manage Serialized Stock'),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            ],
           ),
         ],
       ),
@@ -840,6 +1325,7 @@ class _CounterDashboardScreenState extends State<CounterDashboardScreen> {
                     itemBuilder: (ctx, i) {
                       final c = _allCustomers[i];
                       return Card(
+    
                         child: ListTile(
                           leading: CircleAvatar(
                             backgroundColor: const Color(0xFF0F4C81),
@@ -999,7 +1485,7 @@ class _CounterDashboardScreenState extends State<CounterDashboardScreen> {
                   controller: _searchController,
                   onSubmitted: (_) => _runCustomerSearch(),
                   decoration: InputDecoration(
-                    hintText: 'Search by Customer ID (e.g. 46), Name (Tariq), Phone, or CNIC...',
+                    hintText: 'Enter Khata # (e.g. 48) for exact customer, or type Name (e.g. Attique)...',
                     prefixIcon: const Icon(Icons.search),
                     suffixIcon: _searchController.text.isNotEmpty
                         ? IconButton(
@@ -1007,6 +1493,7 @@ class _CounterDashboardScreenState extends State<CounterDashboardScreen> {
                             icon: const Icon(Icons.clear),
                             onPressed: () {
                               _searchController.clear();
+                              setState(() => _expandedLedgerCustomer = null);
                               _runCustomerSearch();
                             },
                           )
@@ -1026,7 +1513,7 @@ class _CounterDashboardScreenState extends State<CounterDashboardScreen> {
                   ),
                   onPressed: _searching ? null : _runCustomerSearch,
                   icon: const Icon(Icons.search),
-                  label: const Text('Search Ledger'),
+                  label: const Text('Find Customer'),
                 ),
               ),
             ],
@@ -1037,32 +1524,18 @@ class _CounterDashboardScreenState extends State<CounterDashboardScreen> {
             Text(_searchError!, style: const TextStyle(color: Colors.red)),
           Expanded(
             child: !_hasSearched
-                ? Center(
-                    child: Column(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Icon(Icons.person_search_outlined, size: 64, color: Colors.blueGrey.shade200),
-                        const SizedBox(height: 12),
-                        const Text(
-                          'Ready at Counter',
-                          style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold, color: Colors.blueGrey),
-                        ),
-                        const SizedBox(height: 4),
-                        const Text(
-                          'Enter a Customer Code, Name, Phone, or CNIC above to open their installment ledger.',
-                          style: TextStyle(color: Colors.grey),
-                        ),
-                      ],
-                    ),
-                  )
+                ? _buildCommandCenterOverview()
                 : _customers.isEmpty && !_searching
-                    ? const Center(child: Text('No matching customers found.'))
+                    ? const Center(child: Text('No matching customer found.'))
                     : ListView.builder(
                         itemCount: _customers.length,
                         itemBuilder: (ctx, idx) {
                           final cust = _customers[idx];
+                          final isLedgerOpen = _expandedLedgerCustomer?.id == cust.id;
+
                           return Card(
-                            margin: const EdgeInsets.only(bottom: 16),
+                            key: ValueKey('customer_card_${cust.id}'),
+                            margin: const EdgeInsets.only(bottom: 14),
                             elevation: 2,
                             child: Padding(
                               padding: const EdgeInsets.all(16),
@@ -1078,65 +1551,53 @@ class _CounterDashboardScreenState extends State<CounterDashboardScreen> {
                                           crossAxisAlignment: CrossAxisAlignment.start,
                                           children: [
                                             Text(
-                                              '${cust.fullName} (Code: ${cust.customerId})',
+                                              '${cust.fullName} (Khata #: ${cust.customerId})',
                                               style: const TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
                                             ),
+                                            const SizedBox(height: 2),
                                             Text('Phone: ${cust.phonePrimary}  |  CNIC: ${cust.nationalId}'),
                                             Text('Address: ${cust.homeAddress}', style: const TextStyle(color: Colors.grey)),
                                             const SizedBox(height: 8),
                                             Container(
-                                              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                                              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
                                               decoration: BoxDecoration(
-                                                color: cust.guarantors.isEmpty
-                                                    ? Colors.orange.shade50
-                                                    : Colors.teal.shade50,
-                                                borderRadius: BorderRadius.circular(8),
+                                                color: cust.guarantors.isEmpty ? Colors.orange.shade50 : Colors.teal.shade50,
+                                                borderRadius: BorderRadius.circular(6),
                                                 border: Border.all(
-                                                  color: cust.guarantors.isEmpty
-                                                      ? Colors.orange.shade200
-                                                      : Colors.teal.shade200,
+                                                  color: cust.guarantors.isEmpty ? Colors.orange.shade200 : Colors.teal.shade200,
                                                 ),
                                               ),
                                               child: Row(
                                                 children: [
                                                   Icon(
                                                     Icons.verified_user_outlined,
-                                                    size: 20,
-                                                    color: cust.guarantors.isEmpty
-                                                        ? Colors.orange.shade800
-                                                        : Colors.teal.shade800,
+                                                    size: 18,
+                                                    color: cust.guarantors.isEmpty ? Colors.orange.shade800 : Colors.teal.shade800,
                                                   ),
                                                   const SizedBox(width: 8),
                                                   Expanded(
                                                     child: cust.guarantors.isEmpty
                                                         ? Text(
-                                                            'No Guarantor (Zamin) recorded for this customer.',
-                                                            style: TextStyle(
-                                                              color: Colors.orange.shade900,
-                                                              fontSize: 13,
-                                                              fontWeight: FontWeight.w500,
-                                                            ),
+                                                            'No Zamin (Guarantor) on file.',
+                                                            style: TextStyle(color: Colors.orange.shade900, fontSize: 13),
                                                           )
                                                         : Column(
                                                             crossAxisAlignment: CrossAxisAlignment.start,
                                                             children: cust.guarantors
-                                                                .map(
-                                                                  (g) => Text(
-                                                                    'Zamin (${g.relationship}): ${g.fullName}  •  Phone: ${g.phone}  •  CNIC: ${g.nationalId}  •  Address: ${g.homeAddress}',
-                                                                    style: TextStyle(
-                                                                      color: Colors.teal.shade900,
-                                                                      fontWeight: FontWeight.w600,
-                                                                      fontSize: 13,
-                                                                    ),
-                                                                  ),
-                                                                )
+                                                                .map((g) => Text(
+                                                                      'Zamin (${g.relationship}): ${g.fullName} • ${g.phone} • CNIC: ${g.nationalId}',
+                                                                      style: TextStyle(
+                                                                        color: Colors.teal.shade900,
+                                                                        fontWeight: FontWeight.w600,
+                                                                        fontSize: 13,
+                                                                      ),
+                                                                    ))
                                                                 .toList(),
                                                           ),
                                                   ),
-                                                  TextButton.icon(
+                                                  TextButton(
                                                     onPressed: () => _showAddGuarantorDialog(cust),
-                                                    icon: const Icon(Icons.person_add_alt_1, size: 16),
-                                                    label: const Text('+ Add Zamin'),
+                                                    child: const Text('+ Add Zamin'),
                                                   ),
                                                 ],
                                               ),
@@ -1144,32 +1605,69 @@ class _CounterDashboardScreenState extends State<CounterDashboardScreen> {
                                           ],
                                         ),
                                       ),
-                                      const SizedBox(width: 12),
-                                      Container(
-                                        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
-                                        decoration: BoxDecoration(
-                                          color: Colors.blue.shade50,
-                                          borderRadius: BorderRadius.circular(8),
-                                        ),
-                                        child: Column(
-                                          crossAxisAlignment: CrossAxisAlignment.end,
-                                          children: [
-                                            const Text('Total Active Balance', style: TextStyle(fontSize: 12)),
-                                            Text(
-                                              'Rs. ${cust.totalActiveBalance}',
-                                              style: const TextStyle(
-                                                fontSize: 18,
-                                                fontWeight: FontWeight.bold,
-                                                color: Color(0xFF0F4C81),
-                                              ),
+                                      const SizedBox(width: 16),
+                                      Column(
+                                        crossAxisAlignment: CrossAxisAlignment.end,
+                                        children: [
+                                          Container(
+                                            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+                                            decoration: BoxDecoration(
+                                              color: Colors.blue.shade50,
+                                              borderRadius: BorderRadius.circular(8),
                                             ),
-                                          ],
-                                        ),
+                                            child: Column(
+                                              crossAxisAlignment: CrossAxisAlignment.end,
+                                              children: [
+                                                const Text('Active Balance', style: TextStyle(fontSize: 12)),
+                                                Text(
+                                                  'Rs. ${cust.totalActiveBalance}',
+                                                  style: const TextStyle(
+                                                    fontSize: 18,
+                                                    fontWeight: FontWeight.bold,
+                                                    color: Color(0xFF0F4C81),
+                                                  ),
+                                                ),
+                                              ],
+                                            ),
+                                          ),
+                                          const SizedBox(height: 8),
+                                          ElevatedButton.icon(
+                                            style: ElevatedButton.styleFrom(
+                                              backgroundColor: isLedgerOpen ? Colors.blueGrey : const Color(0xFF0F4C81),
+                                              foregroundColor: Colors.white,
+                                            ),
+                                            onPressed: () {
+                                              setState(() {
+                                                _expandedLedgerCustomer = isLedgerOpen ? null : cust;
+                                              });
+                                            },
+                                            icon: Icon(isLedgerOpen ? Icons.expand_less : Icons.receipt_long, size: 18),
+                                            label: Text(isLedgerOpen ? 'Hide Ledger' : 'Open Ledger (${cust.contracts.length})'),
+                                          ),
+                                        ],
                                       ),
                                     ],
                                   ),
-                                  const Divider(height: 24),
-                                  ...cust.contracts.map((contract) => _buildContractSection(contract)),
+                                  // Ledger contracts ONLY render when the cashier clicks "Open Ledger"
+                                  if (isLedgerOpen) ...[
+                                    const Divider(height: 24),
+                                    if (cust.contracts.isEmpty)
+                                      const Text('No installment contracts on file for this customer.')
+                                    else
+                                       ...(List<ContractModel>.from(cust.contracts)
+                                             ..sort((a, b) {
+                                               final aDone = a.status.toUpperCase() == 'COMPLETED' || a.status.toUpperCase() == 'SETTLED' ? 1 : 0;
+                                               final bDone = b.status.toUpperCase() == 'COMPLETED' || b.status.toUpperCase() == 'SETTLED' ? 1 : 0;
+                                               if (aDone != bDone) return aDone.compareTo(bDone);
+                                               return b.id.compareTo(a.id);
+                                             }))
+                                           .map(
+                                             (contract) => KeyedSubtree(
+                                              key: ValueKey('contract_${contract.id}'),
+                                              child: _buildContractSection(contract),
+                                            ),
+                                          ),
+                                  ],
                                 ],
                               ),
                             ),
@@ -1318,9 +1816,17 @@ class _CounterDashboardScreenState extends State<CounterDashboardScreen> {
                       const SizedBox(width: 8),
                       IconButton.filledTonal(
                         tooltip: 'Register New Customer',
-                        onPressed: _showAddCustomerDialog,
-                        icon: const Icon(Icons.person_add),
-                      ),
+                        onPressed: () async {
+                          final createdCode = await _showAddCustomerDialog();
+                          if (createdCode == null || !mounted) return;
+                          await _loadCustomersDirectory();
+                          if (!mounted) return;
+                          setState(() {
+                           _selectedCustomerCode = createdCode.toString();
+                         });
+                       },
+                       icon: const Icon(Icons.person_add),
+                     ),
                     ],
                   ),
                   const SizedBox(height: 12),
